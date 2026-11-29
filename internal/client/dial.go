@@ -1,8 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -151,10 +155,14 @@ type dialer struct {
 	key   door.Key
 	eps   *endpoints
 	roots *x509.CertPool
+	pin   []byte
 }
 
 func newDialer(cfg *Config, key door.Key) (*dialer, error) {
 	d := &dialer{cfg: cfg, key: key, eps: newEndpoints(cfg.Endpoints, cfg.Server, cfg.Port)}
+	if cfg.Pin != "" {
+		d.pin, _ = hex.DecodeString(cfg.Pin) // checked by Normalize
+	}
 	if cfg.CAFile != "" {
 		pem, err := os.ReadFile(cfg.CAFile)
 		if err != nil {
@@ -179,11 +187,7 @@ func (d *dialer) tlsConn(ctx context.Context, forWebSocket bool) (net.Conn, erro
 		d.eps.report(ep, err)
 		return nil, err
 	}
-	uc := utls.UClient(raw, &utls.Config{
-		ServerName:         d.cfg.Server,
-		RootCAs:            d.roots,
-		InsecureSkipVerify: d.cfg.Insecure,
-	}, utls.HelloChrome_Auto)
+	uc := utls.UClient(raw, d.tlsConfig(), utls.HelloChrome_Auto)
 	if forWebSocket {
 		if err := uc.BuildHandshakeState(); err != nil {
 			raw.Close()
@@ -209,8 +213,29 @@ func (d *dialer) tlsConn(ctx context.Context, forWebSocket bool) (net.Conn, erro
 	return uc, nil
 }
 
+func (d *dialer) tlsConfig() *utls.Config {
+	c := &utls.Config{
+		ServerName:         d.cfg.Server,
+		RootCAs:            d.roots,
+		InsecureSkipVerify: d.cfg.Insecure,
+	}
+	if d.pin != nil {
+		// The pinned certificate replaces CA verification entirely.
+		c.InsecureSkipVerify = true
+		c.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) > 0 {
+				if sum := sha256.Sum256(raw[0]); bytes.Equal(sum[:], d.pin) {
+					return nil
+				}
+			}
+			return errors.New("server certificate does not match the pin")
+		}
+	}
+	return c
+}
+
 func (d *dialer) origin() string {
-	if d.cfg.Port == 443 {
+	if d.cfg.Port == 443 && !strings.Contains(d.cfg.Server, ":") {
 		return "https://" + d.cfg.Server
 	}
 	return "https://" + net.JoinHostPort(d.cfg.Server, strconv.Itoa(d.cfg.Port))

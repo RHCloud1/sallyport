@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon before Android 8: a round badge with the gate. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#2F7DF6" android:pathData="M24,2 A22,22 0 1,1 23.99,2 Z" />
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M16,35 L16,22 A8,8 0 0,1 32,22 L32,35 Z M20,35 L20,22.5 A4,4 0 0,1 28,22.5 L28,35 Z" />
+</vector>

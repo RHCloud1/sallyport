@@ -28,6 +28,9 @@ const (
 	NonceLen = 12
 	macLen   = 16
 	TokenLen = 2 * (NonceLen + macLen)
+
+	// DefaultPath is the door path prefix unless a config says otherwise.
+	DefaultPath = "/api/sync/"
 )
 
 // Key is a user's shared secret.

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sallyport</string>
+    <string name="no_link">未导入链接</string>
+    <string name="state_off">未连接</string>
+    <string name="state_connecting">连接中…</string>
+    <string name="state_on">已连接</string>
+    <string name="btn_on">开启</string>
+    <string name="btn_off">关闭</string>
+    <string name="mode_rule">规则</string>
+    <string name="mode_global">全局</string>
+    <string name="mode_hint_rule">国内网站直连，其余走代理</string>
+    <string name="mode_hint_global">全部流量走代理</string>
+    <string name="import_link">从剪贴板导入链接</string>
+    <string name="imported">导入成功</string>
+    <string name="bad_link">剪贴板里没有 sallyport:// 链接</string>
+    <string name="need_link">请先复制 sallyport:// 链接，再点「从剪贴板导入链接」</string>
+    <string name="vpn_denied">没有获得 VPN 权限</string>
+    <string name="notif_channel">连接状态</string>
+    <string name="notif_stop">断开</string>
+</resources>

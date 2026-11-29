@@ -17,9 +17,14 @@ import (
 var version = "dev"
 
 const usage = `usage:
-  sallyport server -c server.json   run the site and tunnel endpoint
-  sallyport client -c client.json   run the local SOCKS5/HTTP proxy
-  sallyport genkey                  print a new user key
+  sallyport server -c server.json      run the site and tunnel endpoint
+  sallyport client -c client.json      run the local SOCKS5/HTTP proxy
+  sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080]
+  sallyport genkey                     print a new user key
+  sallyport gencert -host H -dir D     write a self-signed certificate, print its pin
+  sallyport pin -cert cert.pem         print a certificate's pin
+  sallyport user add|del|list NAME -c server.json
+  sallyport link -c server.json [NAME...]   print share links
   sallyport version
 
 The server reloads its config on SIGHUP (users, the proxy switch, logging,
@@ -28,33 +33,48 @@ certificate).`
 func main() {
 	log.SetFlags(log.LstdFlags)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2)
+		fail()
 	}
+	args := os.Args[2:]
 	switch os.Args[1] {
 	case "server":
-		runServer(configFlag())
+		fs := flag.NewFlagSet("server", flag.ExitOnError)
+		path := fs.String("c", "", "config file")
+		fs.Parse(args)
+		need(*path)
+		runServer(*path)
 	case "client":
-		runClient(configFlag())
+		runClient(args)
 	case "genkey":
 		fmt.Println(door.NewKey())
+	case "gencert":
+		runGencert(args)
+	case "pin":
+		runPin(args)
+	case "user":
+		runUser(args)
+	case "link":
+		runLink(args)
 	case "version":
 		fmt.Println(version)
 	default:
-		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2)
+		if !runPlatform(os.Args[1], args) {
+			fail()
+		}
 	}
 }
 
-func configFlag() string {
-	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
-	path := fs.String("c", "", "config file")
-	fs.Parse(os.Args[2:])
-	if *path == "" {
-		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2)
+func fail() {
+	fmt.Fprintln(os.Stderr, usage)
+	os.Exit(2)
+}
+
+func need(values ...string) {
+	for _, v := range values {
+		if v == "" {
+			fail()
+		}
 	}
-	return *path
 }
 
 func runServer(path string) {
@@ -74,9 +94,33 @@ func runServer(path string) {
 	log.Fatal(s.ListenAndServe())
 }
 
-func runClient(path string) {
-	cfg, err := client.LoadConfig(path)
+func runClient(args []string) {
+	fs := flag.NewFlagSet("client", flag.ExitOnError)
+	path := fs.String("c", "", "config file")
+	link := fs.String("link", "", "share link, instead of -c")
+	mode := fs.String("mode", "", "global or rule (overrides the config)")
+	listen := fs.String("listen", "", "local proxy address (overrides the config)")
+	fs.Parse(args)
+	var cfg *client.Config
+	var err error
+	switch {
+	case *path != "":
+		cfg, err = client.LoadConfig(*path)
+	case *link != "":
+		cfg, err = client.FromLink(*link)
+	default:
+		fail()
+	}
 	if err != nil {
+		log.Fatal(err)
+	}
+	if *mode != "" {
+		cfg.Mode = *mode
+	}
+	if *listen != "" {
+		cfg.Listen = *listen
+	}
+	if err := cfg.Normalize(); err != nil {
 		log.Fatal(err)
 	}
 	c, err := client.New(cfg)

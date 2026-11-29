@@ -13,6 +13,7 @@ UDP 不在本项目范围内（UDP 用 Hysteria2 等方案）。这里只追求�
 
 目录：
 
+- [快速开始](#快速开始)
 - [设计思路](#设计思路)
 - [工作原理](#工作原理)
 - [协议细节](#协议细节)
@@ -25,10 +26,61 @@ UDP 不在本项目范围内（UDP 用 Hysteria2 等方案）。这里只追求�
 - [验证记录](#验证记录)
 - [代码结构与构建](#代码结构与构建)
 
+## 快速开始
+
+### 服务端：一键安装
+
+在 VPS 上用 root 运行：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/RHCloud1/sallyport/main/deploy/install.sh)
+```
+
+只需回答几个问题，其余全部自动完成：
+
+| 问题 | 说明 |
+|---|---|
+| 域名或 IP | 默认是本机公网 IP。用 Cloudflare 或自动申请证书时填域名（先解析到本机） |
+| 连接方式 | 直连本机（默认），或经 Cloudflare CDN |
+| 端口 | 默认 443。Cloudflare 只转发 443/2053/2083/2087/2096/8443 |
+| 证书 | 直连 + 域名 + 443 端口时可自动申请 Let's Encrypt；其他情况用自签证书，客户端靠链接里的指纹校验 |
+| 伪装站 | 可留空。留空时除隧道外的请求一律返回 404；想要伪装就填一个本机网站地址，见[服务端部署](#服务端部署) |
+| 用户名 | 第一个用户，默认 `user1` |
+
+装完会打印 `sallyport://` 导入链接（装了 `qrencode` 还会显示二维码）。再次运行同一条命令，或运行 `sallyport-setup`，进入管理菜单：查看链接、添加/删除用户、更新、重启、看日志、卸载。
+
+无人值守安装：`SP_YES=1 SP_HOST=1.2.3.4 SP_PORT=443 SP_MODE=direct bash install.sh`（还可以设 `SP_CERT=acme|self`、`SP_DECOY`、`SP_USER`、`SP_CF_ONLY=y`）。
+
+### 客户端
+
+从 [Releases](https://github.com/RHCloud1/sallyport/releases) 下载：
+
+| 平台 | 文件 | 用法 |
+|---|---|---|
+| Windows | `Sallyport-windows-*.zip` | 解压运行 `Sallyport.exe`。复制链接，右键托盘图标 →「从剪贴板导入链接」；左键点图标开关。开启时自动设置系统代理，关闭或退出时还原 |
+| Android | `Sallyport-*.apk` | 复制链接 → 点「从剪贴板导入链接」→ 点圆形按钮。以 VPN 方式接管全部流量 |
+| 软路由 | `sallyport-linux-<架构>` + `sallyport-openwrt.init` | 在路由器上跑客户端，再在 PassWall / OpenClash 里加一个 SOCKS5 节点 `127.0.0.1:1080`，详见 `deploy/openwrt/sallyport.init` |
+| 命令行 | `sallyport-linux-*`、`sallyport-windows-amd64.exe` | `sallyport client -link "sallyport://..." -mode rule` |
+
+两种模式：
+
+- **规则**：国内网站、国内 IP 和局域网直连，其余走代理。名单打包在程序里（域名约 11 万条，来自 Loyalsoldier/v2ray-rules-dat；IP 来自 gaoyifan/china-operator-ip），每次构建时刷新。
+- **全局**：全部走代理（局域网除外）。
+
+Windows 客户端走的是系统代理，浏览器和大多数软件都会用；个别不认系统代理的程序不经过它。安卓客户端是 VPN，所有应用都经过它；由于隧道只承载 TCP，规则模式下发往国内的 UDP 直连，其余 UDP 丢弃（QUIC 等会自动退回 TCP），DNS 由客户端自己处理：直连的域名问本地 DNS，其余经隧道问 8.8.8.8。
+
+### 导入链接
+
+```
+sallyport://<密钥>@<地址>:<端口>?pin=<证书指纹>&ep=<IP,IP>&door=<路径>#<名字>
+```
+
+密钥是 base64url；端口为 443 时省略；`pin` 只在自签证书时出现；`ep` 是要连的 Cloudflare IP（可选）；`door` 只在改过暗门路径时出现。链接里有密钥，等同于账号，不要公开。
+
 ## 设计思路
 
 1. **伪装优先，加密其次。** 防火墙不需要知道你传了什么，它只要认出"这是代理"就可以封。所以这里的核心不是更强的加密，而是让流量从外面看起来就是一个真实网站在被正常使用。
-2. **只走 Cloudflare，不直连。** 客户端只和 Cloudflare 通信，服务器防火墙只放行 Cloudflare 的 IP 段。服务器 IP 被封不影响使用；直接扫描服务器 IP 什么也扫不到，也就无从把 IP 和域名对应起来。被封了只需换 IP，域名不变。
+2. **只走 Cloudflare，不直连。** 客户端只和 Cloudflare 通信，服务器防火墙只放行 Cloudflare 的 IP 段。服务器 IP 被封不影响使用；直接扫描服务器 IP 什么也扫不到，也就无从把 IP 和域名对应起来。被封了只需换 IP，域名不变。（一键安装脚本也提供不经 Cloudflare 的直连方式，部署最简单，代价是服务器 IP 直接暴露。）
 3. **背后是真网站，不是假页面。** 普通访问交给真实运行的 File Browser 处理，登录、列目录、下载都是真的，任何探测拿到的都是真网盘的真实响应。
 4. **不模仿任何现成的代理协议。** 没有固定的握手字节、没有可识别的首包长度，也不复用 VMess/Trojan/VLESS 等协议的帧格式。TLS 和 WebSocket 是标准的，因为大量真实网站都在用。
 5. **稳定优先于速度。** 连接池、自动重连、退避排队、多 IP 选优，宁可慢一点也不要断。
@@ -280,34 +332,45 @@ sallyport.exe client -c client.json    # Windows，可写成一个 .bat 双击�
 |---|---|---|
 | `listen` | `:443` | 监听地址，端口需是 Cloudflare 支持的 HTTPS 端口 |
 | `tls_cert` / `tls_key` | 空 | 证书和私钥路径。两者都留空则监听明文 HTTP（仅当前面另有 TLS 终止时） |
-| `decoy` | 必填 | 真网盘地址，例如 `http://127.0.0.1:18080` |
+| `acme_domain` / `acme_email` | 空 | 代替 `tls_cert`：自动向 Let's Encrypt 申请并续期该域名的证书。需要 `listen` 在 443 且对外可达 |
+| `acme_cache` | 配置文件旁的 `acme/` | 自动证书的存放目录，服务进程要能写 |
+| `decoy` | 空 | 伪装站地址，例如 `http://127.0.0.1:18080`。留空则其他请求一律 404 |
 | `door` | `/api/sync/` | 暗门路径前缀，必须以 `/` 开头和结尾，客户端要一致 |
 | `proxy` | `true` | 关掉后站点只剩网盘，所有隧道请求都交给网盘 |
 | `users` | 空 | `[{ "name": "...", "key": "..." }]`，名字唯一，key 来自 `sallyport genkey` |
 | `allow_private` | `false` | 允许隧道访问内网、回环、CGNAT 等地址。默认拒绝，防止用户摸到网盘后台或云厂商元数据接口 |
 | `log_targets` | `false` | 记录每个访问的目标地址。默认不记 |
+| `share` | 空 | `{"server": "域名或IP", "port": 443, "pin": "...", "endpoints": [...], "name": "..."}`，只给 `sallyport link` / `user add` 生成链接用，服务端本身不读 |
 
 ### 客户端 `client.json`
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
+| `link` | 空 | `sallyport://` 链接；下面没填的服务器字段都从链接里取，所以配置可以只有这一行 |
 | `listen` | `127.0.0.1:1080` | 本地代理地址（SOCKS5 + HTTP 同一端口） |
-| `server` | 必填 | 网盘域名 |
+| `mode` | `global` | `global` 全部走代理；`rule` 国内和局域网直连 |
+| `server` | 必填 | 网盘域名，或服务器 IP |
 | `port` | `443` | 与服务端 `listen` 端口一致 |
 | `door` | `/api/sync/` | 与服务端一致 |
 | `key` | 必填 | 该用户的密钥 |
 | `endpoints` | 空 | Cloudflare IP 列表，见[优选 IP](#优选-ip) |
 | `tunnels` | `2` | 最多同时打开的隧道数 |
 | `drive_user` / `drive_pass` | 空 | 网盘账号，用于前奏登录 |
+| `pin` | 空 | 服务器证书的 SHA-256（十六进制）。设了就只认这张证书，用于自签证书的服务器 |
 | `ca_file` / `insecure` | 空 / `false` | 仅用于测试私有证书，正常使用不要设 |
 
 ### 命令
 
 ```
-sallyport server -c server.json    运行服务端（收到 SIGHUP 时重新加载配置）
-sallyport client -c client.json    运行客户端
-sallyport genkey                   生成一把新密钥
-sallyport version                  显示版本
+sallyport server -c server.json              运行服务端（收到 SIGHUP 时重新加载配置）
+sallyport client -c client.json              运行客户端
+sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080]
+sallyport genkey                             生成一把新密钥
+sallyport gencert -host <域名或IP> -dir <目录>  生成自签证书，输出指纹
+sallyport pin -cert cert.pem                 输出证书指纹
+sallyport user add|del|list <名字> -c server.json   管理用户（之后 systemctl reload sallyport）
+sallyport link -c server.json [名字...]      输出导入链接
+sallyport version                            显示版本
 ```
 
 ## 日常运维
@@ -389,10 +452,16 @@ reload 失败（例如 JSON 写错）会在日志里报错并继续用旧配置�
 | `internal/wire` | WebSocket 上的加密记录：AES-GCM、计数器 nonce、小包填充、心跳 |
 | `internal/proto` | 流头（目标地址）、smux 参数、双向转发 |
 | `internal/server` | 网站入口：分流到网盘或隧道、用户、热重载、拒绝内网目标 |
-| `internal/client` | 本地 SOCKS5/HTTP 入口、Chrome TLS、连接池、Cloudflare IP 选择、前奏 |
-| `deploy/` | systemd 服务、Cloudflare 防火墙脚本、File Browser 安装脚本、示例配置 |
+| `internal/client` | 本地 SOCKS5/HTTP 入口、Chrome TLS、证书指纹、连接池、Cloudflare IP 选择、前奏、规则分流 |
+| `internal/link` | `sallyport://` 导入链接 |
+| `internal/rules` | 规则模式的国内域名 / IP 名单（`scripts/update-rules.sh` 刷新） |
+| `internal/tun` | 安卓 VPN：gvisor 用户态网络栈、DNS、按规则直连或走隧道 |
+| `clients/windows` | Windows 托盘客户端 |
+| `clients/android` | 安卓客户端（纯框架 API，`build.sh` 不用 Gradle 直接打包） |
+| `deploy/` | 一键安装脚本、systemd 服务、Cloudflare 防火墙脚本、File Browser 安装脚本、OpenWrt 启动脚本、示例配置 |
+| `.github/workflows/build.yml` | 手动构建：可选只构建服务端 / Windows / 安卓，可选发布到 Release |
 
-依赖：`refraction-networking/utls`、`gorilla/websocket`、`xtaci/smux`、`golang.org/x/net`、`golang.org/x/crypto`。
+依赖：`refraction-networking/utls`、`gorilla/websocket`、`xtaci/smux`、`golang.org/x/net`、`golang.org/x/crypto`；Windows 客户端另用 `fyne.io/systray`，安卓另用 `xjasonlyu/tun2socks`（gvisor）。
 
 需要 Go 1.26 或更新版本：
 
@@ -401,4 +470,8 @@ go build -trimpath -ldflags "-s -w" -o sallyport ./cmd/sallyport
 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o sallyport.exe ./cmd/sallyport
 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o sallyport-arm64 ./cmd/sallyport
 go test ./...
+./clients/windows/build.sh dist     # Windows 托盘客户端
+./clients/android/build.sh dist     # 安卓（需要 Android SDK、JDK；armv7/x86_64 还需要 NDK）
 ```
+
+GitHub 上在 Actions → build → Run workflow 里选要构建的部分和版本号，勾选「发布到 Release」即发布。安卓签名用仓库 Secrets `SALLYPORT_KEYSTORE_B64`（PKCS12 的 base64）和 `SALLYPORT_KEYSTORE_PASS`。

@@ -5,7 +5,9 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,19 +15,26 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/RHCloud1/sallyport/internal/door"
+	"github.com/RHCloud1/sallyport/internal/link"
 	"github.com/RHCloud1/sallyport/internal/proto"
+	"github.com/RHCloud1/sallyport/internal/rules"
 )
 
 type Config struct {
+	// Link is a sallyport:// share link; it fills every server field left
+	// empty here, so a config can be just the link.
+	Link string `json:"link"`
 	// Listen is the local proxy address; it speaks both SOCKS5 and HTTP.
 	Listen string `json:"listen"`
-	// Server is the site's domain name.
+	// Server is the site's domain name, or the server's address.
 	Server string `json:"server"`
 	Port   int    `json:"port"`
 	Door   string `json:"door"`
@@ -40,10 +49,22 @@ type Config struct {
 	// set, the client signs in to it before tunnelling, as its web page would.
 	DriveUser string `json:"drive_user"`
 	DrivePass string `json:"drive_pass"`
+	// Pin is the hex SHA-256 of the server certificate. When set, that exact
+	// certificate is accepted instead of one a public CA signed; this is how
+	// a server with a self-signed certificate is reached.
+	Pin string `json:"pin"`
+	// Mode is "global" (everything through the tunnel, the default) or
+	// "rule" (China and local destinations go direct).
+	Mode string `json:"mode"`
 	// CAFile and Insecure are for testing against a private certificate.
 	CAFile   string `json:"ca_file"`
 	Insecure bool   `json:"insecure"`
 }
+
+const (
+	ModeGlobal = "global"
+	ModeRule   = "rule"
+)
 
 func LoadConfig(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
@@ -54,31 +75,84 @@ func LoadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := c.Normalize(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// FromLink is the config of a share link with every default filled in.
+func FromLink(s string) (*Config, error) {
+	c := &Config{Link: s}
+	if err := c.Normalize(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Normalize applies Link and the defaults, and checks what is left.
+func (c *Config) Normalize() error {
+	if c.Link != "" {
+		l, err := link.Parse(c.Link)
+		if err != nil {
+			return err
+		}
+		fill := func(dst *string, v string) {
+			if *dst == "" {
+				*dst = v
+			}
+		}
+		fill(&c.Server, l.Server)
+		fill(&c.Key, l.Key)
+		fill(&c.Door, l.Door)
+		fill(&c.Pin, l.Pin)
+		fill(&c.DriveUser, l.DriveUser)
+		fill(&c.DrivePass, l.DrivePass)
+		if c.Port == 0 {
+			c.Port = l.Port
+		}
+		if len(c.Endpoints) == 0 {
+			c.Endpoints = l.Endpoints
+		}
+	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:1080"
 	}
 	if c.Server == "" {
-		return nil, errors.New("server is required")
+		return errors.New("server is required")
 	}
 	if c.Port == 0 {
 		c.Port = 443
 	}
 	if c.Door == "" {
-		c.Door = "/api/sync/"
+		c.Door = door.DefaultPath
 	}
 	if !strings.HasPrefix(c.Door, "/") || !strings.HasSuffix(c.Door, "/") {
-		return nil, errors.New("door must start and end with /")
+		return errors.New("door must start and end with /")
 	}
 	if c.Tunnels <= 0 {
 		c.Tunnels = 2
 	}
-	return &c, nil
+	if c.Pin != "" {
+		if b, err := hex.DecodeString(c.Pin); err != nil || len(b) != sha256.Size {
+			return errors.New("pin must be a hex SHA-256")
+		}
+	}
+	switch c.Mode {
+	case "":
+		c.Mode = ModeGlobal
+	case ModeGlobal, ModeRule:
+	default:
+		return fmt.Errorf("mode must be %q or %q", ModeGlobal, ModeRule)
+	}
+	return nil
 }
 
 type Client struct {
 	cfg  *Config
 	pool *pool
 	eps  *endpoints
+	rule atomic.Bool
 }
 
 func New(cfg *Config) (*Client, error) {
@@ -90,19 +164,35 @@ func New(cfg *Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{cfg: cfg, pool: newPool(d, cfg.Tunnels), eps: d.eps}, nil
+	c := &Client{cfg: cfg, pool: newPool(d, cfg.Tunnels), eps: d.eps}
+	c.SetMode(cfg.Mode)
+	return c, nil
 }
 
-func (c *Client) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", c.cfg.Listen)
-	if err != nil {
-		return err
+// SetMode switches between ModeGlobal and ModeRule; new connections follow
+// the new mode at once.
+func (c *Client) SetMode(mode string) {
+	c.rule.Store(mode == ModeRule)
+	if mode == ModeRule {
+		go rules.Load()
 	}
-	log.Printf("local proxy on %s (socks5 + http) -> %s", ln.Addr(), c.cfg.Server)
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-	}()
+}
+
+// Direct reports whether host should bypass the tunnel in the current mode.
+// The local network is always reached directly.
+func (c *Client) Direct(host string) bool {
+	if c.rule.Load() {
+		return rules.DirectHost(host)
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return rules.Local(ip)
+	}
+	return false
+}
+
+// Start runs the tunnel pool in the background until ctx ends. Run calls it;
+// other front ends (the Android VPN) call it and then use Dial.
+func (c *Client) Start(ctx context.Context) {
 	go c.pool.maintain(ctx)
 	go c.remeasure(ctx)
 	go func() {
@@ -111,6 +201,38 @@ func (c *Client) Run(ctx context.Context) error {
 			s.Close()
 		}
 	}()
+}
+
+// Dial opens a stream to target ("host:port") through a tunnel, sending
+// prefix (the application's first bytes, if already known) with the address.
+func (c *Client) Dial(ctx context.Context, target string, prefix []byte) (net.Conn, error) {
+	stream, err := c.pool.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	head, err := proto.AppendAddr(make([]byte, 0, 300+len(prefix)), target)
+	if err != nil {
+		stream.Close()
+		return nil, err
+	}
+	if _, err := stream.Write(append(head, prefix...)); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (c *Client) Run(ctx context.Context) error {
+	ln, err := net.Listen("tcp", c.cfg.Listen)
+	if err != nil {
+		return err
+	}
+	log.Printf("local proxy on %s (socks5 + http, %s mode) -> %s", ln.Addr(), c.cfg.Mode, c.cfg.Server)
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	c.Start(ctx)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -187,24 +309,37 @@ func (c *Client) serveLocal(ctx context.Context, conn net.Conn) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	stream, err := c.pool.open(ctx)
+	var out net.Conn
+	if host, _, _ := net.SplitHostPort(target); c.Direct(host) {
+		out, err = directDial(ctx, target, prefix)
+	} else {
+		out, err = c.Dial(ctx, target, prefix)
+	}
 	if err != nil {
 		return
 	}
-	defer stream.Close()
-	head, err := proto.AppendAddr(make([]byte, 0, 300+len(prefix)), target)
-	if err != nil {
-		return
-	}
-	if _, err := stream.Write(append(head, prefix...)); err != nil {
-		return
-	}
+	defer out.Close()
 	if req != nil && req.Method != http.MethodConnect {
-		if err := req.Write(stream); err != nil {
+		if err := req.Write(out); err != nil {
 			return
 		}
 	}
-	proto.Relay(localConn{br, conn}, stream, time.Minute)
+	proto.Relay(localConn{br, conn}, out, time.Minute)
+}
+
+func directDial(ctx context.Context, target string, prefix []byte) (net.Conn, error) {
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	out, err := d.DialContext(ctx, "tcp", target)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefix) > 0 {
+		if _, err := out.Write(prefix); err != nil {
+			out.Close()
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // peekInitial returns what the application sends within a few milliseconds

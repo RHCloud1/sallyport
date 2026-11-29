@@ -2,3 +2,4 @@
 /sallyport.exe
 /dist/
 *.local.json
+/clients/windows/*.syso

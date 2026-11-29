@@ -1,6 +1,7 @@
-// Package server is the drive-site front: every request goes to the decoy
+// Package server is the site front: every request goes to the decoy
 // application unless it is a WebSocket upgrade on the door path carrying a
-// valid token, in which case it becomes a tunnel.
+// valid token, in which case it becomes a tunnel. Without a decoy, every
+// other request gets a plain 404.
 package server
 
 import (
@@ -16,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +26,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/xtaci/smux"
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/RHCloud1/sallyport/internal/door"
 	"github.com/RHCloud1/sallyport/internal/proto"
@@ -40,27 +44,49 @@ type Config struct {
 	Listen string `json:"listen"`
 	// TLSCert and TLSKey enable HTTPS. Leave both empty only when another
 	// local server terminates TLS in front of this one.
-	TLSCert string `json:"tls_cert"`
-	TLSKey  string `json:"tls_key"`
+	TLSCert string `json:"tls_cert,omitempty"`
+	TLSKey  string `json:"tls_key,omitempty"`
+	// ACMEDomain, instead of tls_cert/tls_key, gets a Let's Encrypt
+	// certificate for that domain by itself. It needs Listen on port 443
+	// reachable from the internet, with the domain pointing at this server.
+	ACMEDomain string `json:"acme_domain,omitempty"`
+	ACMEEmail  string `json:"acme_email,omitempty"`
+	// ACMECache is where the certificate is kept; default "acme" next to
+	// the config file.
+	ACMECache string `json:"acme_cache,omitempty"`
 	// Decoy is the real application everybody else sees, e.g. a File Browser
-	// listening on "http://127.0.0.1:8080".
-	Decoy string `json:"decoy"`
+	// listening on "http://127.0.0.1:8080". Optional.
+	Decoy string `json:"decoy,omitempty"`
 	// Door is the path prefix tunnel requests use; it must match the clients.
-	Door string `json:"door"`
+	Door string `json:"door,omitempty"`
 	// Proxy turns tunnelling on. With it off the site is only the decoy.
-	Proxy *bool  `json:"proxy"`
+	Proxy *bool  `json:"proxy,omitempty"`
 	Users []User `json:"users"`
 	// AllowPrivate lets tunnels reach loopback and private addresses on the
 	// server's network. Off by default so a user cannot reach the decoy's
 	// admin side or a cloud metadata service.
-	AllowPrivate bool `json:"allow_private"`
+	AllowPrivate bool `json:"allow_private,omitempty"`
 	// LogTargets logs every destination. Off by default.
-	LogTargets bool `json:"log_targets"`
+	LogTargets bool `json:"log_targets,omitempty"`
+	// Share is how clients reach this server; "sallyport link" turns it
+	// into share links. The server itself does not use it.
+	Share *Share `json:"share,omitempty"`
 }
 
-const DefaultDoor = "/api/sync/"
+// Share is the public side of the server, as written into share links.
+type Share struct {
+	// Name prefixes the user name in the links' display name.
+	Name      string   `json:"name,omitempty"`
+	Server    string   `json:"server"`
+	Port      int      `json:"port,omitempty"`
+	Pin       string   `json:"pin,omitempty"`
+	Endpoints []string `json:"endpoints,omitempty"`
+}
 
-func LoadConfig(path string) (*Config, error) {
+const DefaultDoor = door.DefaultPath
+
+// ReadConfig parses the file without filling in defaults, for editing.
+func ReadConfig(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -69,6 +95,24 @@ func LoadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	return &c, nil
+}
+
+// WriteConfig rewrites the file in place, keeping its owner and mode.
+func WriteConfig(path string, c *Config) error {
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o600)
+}
+
+func LoadConfig(path string) (*Config, error) {
+	cp, err := ReadConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	c := *cp
 	if c.Listen == "" {
 		c.Listen = ":443"
 	}
@@ -78,11 +122,14 @@ func LoadConfig(path string) (*Config, error) {
 	if !strings.HasPrefix(c.Door, "/") || !strings.HasSuffix(c.Door, "/") {
 		return nil, errors.New("door must start and end with /")
 	}
-	if c.Decoy == "" {
-		return nil, errors.New("decoy is required")
-	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return nil, errors.New("set both tls_cert and tls_key, or neither")
+	}
+	if c.ACMEDomain != "" && c.TLSCert != "" {
+		return nil, errors.New("set acme_domain or tls_cert, not both")
+	}
+	if c.ACMEDomain != "" && c.ACMECache == "" {
+		c.ACMECache = filepath.Join(filepath.Dir(path), "acme")
 	}
 	return &c, nil
 }
@@ -132,7 +179,8 @@ type Server struct {
 	cfgPath  string
 	listen   string
 	useTLS   bool
-	decoy    *httputil.ReverseProxy
+	acme     *autocert.Manager
+	decoy    http.Handler // nil without a decoy
 	verifier *door.Verifier
 	state    atomic.Pointer[state]
 	upgrader websocket.Upgrader
@@ -151,14 +199,10 @@ func New(cfgPath string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := url.Parse(cfg.Decoy)
-	if err != nil || target.Host == "" {
-		return nil, fmt.Errorf("bad decoy url %q", cfg.Decoy)
-	}
 	s := &Server{
 		cfgPath:  cfgPath,
 		listen:   cfg.Listen,
-		useTLS:   cfg.TLSCert != "",
+		useTLS:   cfg.TLSCert != "" || cfg.ACMEDomain != "",
 		verifier: door.NewVerifier(),
 		sessions: map[*smux.Session]string{},
 		upgrader: websocket.Upgrader{
@@ -168,23 +212,18 @@ func New(cfgPath string) (*Server, error) {
 		},
 	}
 	s.state.Store(st)
-	s.decoy = &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(target)
-			r.Out.Host = r.In.Host
-			r.SetXForwarded()
-			if ip := r.In.Header.Get("CF-Connecting-IP"); ip != "" {
-				r.Out.Header.Set("X-Forwarded-For", ip)
-			}
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			resp.Header.Del("Server") // the front's own header is the only one
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			w.WriteHeader(http.StatusBadGateway)
-		},
-		ErrorLog: log.New(discard{}, "", 0),
+	if cfg.ACMEDomain != "" {
+		s.acme = &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(cfg.ACMEDomain),
+			Cache:      autocert.DirCache(cfg.ACMECache),
+			Email:      cfg.ACMEEmail,
+		}
+	}
+	if cfg.Decoy != "" {
+		if s.decoy, err = newDecoy(cfg.Decoy); err != nil {
+			return nil, err
+		}
 	}
 	s.dialer = net.Dialer{
 		Timeout:   10 * time.Second,
@@ -204,6 +243,31 @@ func New(cfgPath string) (*Server, error) {
 		},
 	}
 	return s, nil
+}
+
+func newDecoy(raw string) (http.Handler, error) {
+	target, err := url.Parse(raw)
+	if err != nil || target.Host == "" {
+		return nil, fmt.Errorf("bad decoy url %q", raw)
+	}
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(target)
+			r.Out.Host = r.In.Host
+			r.SetXForwarded()
+			if ip := r.In.Header.Get("CF-Connecting-IP"); ip != "" {
+				r.Out.Header.Set("X-Forwarded-For", ip)
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del("Server") // the front's own header is the only one
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			w.WriteHeader(http.StatusBadGateway)
+		},
+		ErrorLog: log.New(discard{}, "", 0),
+	}, nil
 }
 
 type discard struct{}
@@ -227,7 +291,7 @@ func (s *Server) Reload() error {
 	if err != nil {
 		return err
 	}
-	if s.useTLS && st.cert == nil {
+	if s.useTLS && s.acme == nil && st.cert == nil {
 		return errors.New("tls_cert cannot be removed by a reload")
 	}
 	st.door = s.state.Load().door
@@ -272,6 +336,10 @@ func (s *Server) ListenAndServe() error {
 			return s.state.Load().cert, nil
 		},
 	}
+	if s.acme != nil {
+		srv.TLSConfig.GetCertificate = s.acme.GetCertificate
+		srv.TLSConfig.NextProtos = append(srv.TLSConfig.NextProtos, acme.ALPNProto)
+	}
 	return srv.ListenAndServeTLS("", "")
 }
 
@@ -283,6 +351,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.serveTunnel(w, r, st.names[i], st.keys[i], nonce)
 			return
 		}
+	}
+	if s.decoy == nil {
+		http.NotFound(w, r)
+		return
 	}
 	s.decoy.ServeHTTP(w, r)
 }
