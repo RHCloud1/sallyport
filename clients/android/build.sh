@@ -14,7 +14,7 @@ ver=${ver#v}
 code=${VERSION_CODE:-1}
 src=clients/android
 BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-# A stable platform: preview ones (android-37.2-beta3) lack classes javac needs.
+# A stable platform, preferring the target SDK; not a preview one.
 PLATFORM=${ANDROID_PLATFORM:-}
 if [ -z "$PLATFORM" ]; then
 	PLATFORM=$(ls -d "$ANDROID_HOME"/platforms/android-* | grep -E '/android-[0-9]+$' | sort -V | tail -1)
@@ -53,7 +53,8 @@ fi
 	--version-code "$code" --version-name "$ver" "$work/res.zip"
 
 mkdir -p "$work/classes" "$work/dex"
-javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -Xlint:-options \
+# core-lambda-stubs.jar has what lambdas compile against; d8 desugars them.
+javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR:$BT/core-lambda-stubs.jar" -Xlint:-options \
 	-d "$work/classes" $(find "$src/src" "$work/gen" -name '*.java')
 "$BT/d8" --release --min-api 24 --lib "$JAR" --output "$work/dex" $(find "$work/classes" -name '*.class')
 
