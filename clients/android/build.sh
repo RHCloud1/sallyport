@@ -14,7 +14,13 @@ ver=${ver#v}
 code=${VERSION_CODE:-1}
 src=clients/android
 BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-JAR=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)/android.jar
+# A stable platform: preview ones (android-37.2-beta3) lack classes javac needs.
+PLATFORM=${ANDROID_PLATFORM:-}
+if [ -z "$PLATFORM" ]; then
+	PLATFORM=$(ls -d "$ANDROID_HOME"/platforms/android-* | grep -E '/android-[0-9]+$' | sort -V | tail -1)
+	[ -d "$ANDROID_HOME/platforms/android-35" ] && PLATFORM=$ANDROID_HOME/platforms/android-35
+fi
+JAR=$PLATFORM/android.jar
 NDK=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
