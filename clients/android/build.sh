@@ -7,7 +7,7 @@
 # Signing: SALLYPORT_KEYSTORE (PKCS12 file), SALLYPORT_KEYSTORE_PASS and
 # SALLYPORT_KEY_ALIAS (default "sallyport"). Without them a throwaway key
 # is made, and such an APK cannot upgrade one signed with the real key.
-set -eux
+set -eu
 out=$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)
 ver=${VERSION:-0.0.0}
 ver=${ver#v}
