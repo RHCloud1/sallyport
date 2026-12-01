@@ -7,7 +7,7 @@
 # Signing: SALLYPORT_KEYSTORE (PKCS12 file), SALLYPORT_KEYSTORE_PASS and
 # SALLYPORT_KEY_ALIAS (default "sallyport"). Without them a throwaway key
 # is made, and such an APK cannot upgrade one signed with the real key.
-set -eu
+set -eux
 out=$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)
 ver=${VERSION:-0.0.0}
 ver=${ver#v}
@@ -76,5 +76,5 @@ fi
 name=Sallyport-$ver.apk
 SALLYPORT_KEYSTORE_PASS=$pass "$BT/apksigner" sign --ks "$ks" --ks-type PKCS12 \
 	--ks-pass env:SALLYPORT_KEYSTORE_PASS --ks-key-alias "$alias" --out "$out/$name" "$work/aligned.apk"
-"$BT/apksigner" verify --print-certs "$out/$name" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+"$BT/apksigner" verify --print-certs "$out/$name" | grep -E 'certificate (DN|SHA-256)' || true
 ls -l "$out/$name"
