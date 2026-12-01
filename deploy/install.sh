@@ -64,9 +64,12 @@ latest_version() {
 		echo "$SALLYPORT_VERSION"
 		return
 	fi
-	# 包括预发布版本：取最新的一个
-	curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" |
-		grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/'
+	# 包括预发布版本：取最新的一个。先整个读下来再找：管道里提前退出的
+	# grep 会让 curl 写入失败，在 pipefail 下整个脚本悄悄退出。
+	local json
+	json=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1") ||
+		die "查询最新版本失败（可以用 SALLYPORT_VERSION 指定版本）"
+	sed -nE '/"tag_name"/{s/.*"tag_name": *"([^"]+)".*/\1/p;q}' <<<"$json"
 }
 
 download() {
@@ -92,12 +95,13 @@ public_ip() {
 }
 
 port_busy() {
-	ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$1\$"
+	# awk 读完全部输出（grep -q 会提前退出，在 pipefail 下结果不可靠）
+	ss -ltnH 2>/dev/null | awk -v re="[:.]$1\$" '$4 ~ re {f = 1} END {exit !f}'
 }
 
 open_firewall() {
 	local p=$1
-	if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+	if command -v ufw >/dev/null && [[ $(ufw status 2>/dev/null) == *"Status: active"* ]]; then
 		ufw allow "$p/tcp" >/dev/null && echo "ufw 已放行 $p/tcp"
 	fi
 	if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
