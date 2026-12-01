@@ -52,6 +52,9 @@ func (p *pool) open(ctx context.Context) (*smux.Stream, error) {
 			return nil, err
 		}
 		s, err := t.sess.OpenStream()
+		p.mu.Lock()
+		t.opening--
+		p.mu.Unlock()
 		if err == nil {
 			return s, nil
 		}
@@ -60,6 +63,9 @@ func (p *pool) open(ctx context.Context) (*smux.Stream, error) {
 	return nil, errUnavailable
 }
 
+// pick returns the tunnel for a new stream, counted in its opening until
+// the caller has opened the stream, so that a burst of requests sees the
+// load it is about to add and spreads over a new tunnel.
 func (p *pool) pick(ctx context.Context) (*tunnel, error) {
 	for {
 		p.mu.Lock()
@@ -71,11 +77,12 @@ func (p *pool) pick(ctx context.Context) (*tunnel, error) {
 				continue
 			}
 			active++
-			if best == nil || t.sess.NumStreams() < best.sess.NumStreams() {
+			if best == nil || t.load() < best.load() {
 				best = t
 			}
 		}
-		if best != nil && (best.sess.NumStreams() < streamsPerTunnel || active >= p.max || p.dialing != nil) {
+		if best != nil && (best.load() < streamsPerTunnel || active >= p.max || p.dialing != nil) {
+			best.opening++
 			p.mu.Unlock()
 			return best, nil
 		}
@@ -89,10 +96,12 @@ func (p *pool) pick(ctx context.Context) (*tunnel, error) {
 			}
 		}
 		if wait := p.backoff - time.Since(p.failedAt); wait > 0 {
-			p.mu.Unlock()
 			if best != nil {
+				best.opening++
+				p.mu.Unlock()
 				return best, nil
 			}
+			p.mu.Unlock()
 			// Hold the request until the next attempt rather than failing
 			// it; applications see a slow connect instead of an error.
 			if wait > 10*time.Second {
@@ -118,6 +127,9 @@ func (p *pool) pick(ctx context.Context) (*tunnel, error) {
 		if err != nil {
 			p.failedAt = time.Now()
 			p.backoff = min(max(2*p.backoff, time.Second), 30*time.Second)
+			if best != nil {
+				best.opening++
+			}
 			p.mu.Unlock()
 			log.Printf("tunnel: %v", err)
 			if best != nil {
@@ -128,6 +140,7 @@ func (p *pool) pick(ctx context.Context) (*tunnel, error) {
 		p.backoff = 0
 		p.warmed = true
 		p.tunnels = append(p.tunnels, t)
+		t.opening++
 		n := len(p.tunnels)
 		p.mu.Unlock()
 		log.Printf("tunnel up (%d open)", n)
@@ -195,14 +208,14 @@ func (p *pool) tick(now time.Time) {
 	hadTunnels := len(p.tunnels) > 0
 	busy := 0
 	for _, t := range p.tunnels {
-		if t.sess.NumStreams() > 0 {
+		if t.load() > 0 {
 			busy++
 			t.idleFrom = now
 		}
 	}
 	kept := p.tunnels[:0]
 	for _, t := range p.tunnels {
-		n := t.sess.NumStreams()
+		n := t.load()
 		idle := now.Sub(t.idleFrom)
 		if now.Sub(t.born) > t.maxAge {
 			t.draining = true // takes no new streams; closes once empty

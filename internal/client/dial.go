@@ -248,9 +248,13 @@ type tunnel struct {
 	born     time.Time
 	maxAge   time.Duration
 	draining bool
+	opening  int       // streams picked but not yet opened; guarded by pool.mu
 	idleFrom time.Time // when the stream count last dropped to zero
 	nextPing time.Time
 }
+
+// load is the tunnel's streams, counting those about to open.
+func (t *tunnel) load() int { return t.sess.NumStreams() + t.opening }
 
 func (d *dialer) tunnel(ctx context.Context) (*tunnel, error) {
 	token, nonce := door.Token(d.key, time.Now())
