@@ -7,7 +7,8 @@
 # 更新、卸载。
 #
 # 无人值守安装：设置 SP_YES=1，并按需设置 SP_HOST SP_PORT SP_MODE(direct|cf)
-# SP_CERT(acme|self) SP_DECOY SP_USER SP_CF_ONLY(y|n)；SALLYPORT_VERSION 指定版本。
+# SP_CERT(acme|self) SP_DECOY SP_USER SP_CF_ONLY(y|n) SP_BBR(y|n，默认 y)；
+# SALLYPORT_VERSION 指定版本。
 set -euo pipefail
 
 REPO=RHCloud1/sallyport
@@ -19,6 +20,8 @@ UNIT=/etc/systemd/system/sallyport.service
 CF_UNIT=/etc/systemd/system/sallyport-cf.service
 CF_SCRIPT=/usr/local/lib/sallyport/cloudflare-only.sh
 CF_PORTS="443 2053 2083 2087 2096 8443"
+BBR_CONF=/etc/sysctl.d/90-sallyport-bbr.conf
+BBR_MOD=/etc/modules-load.d/sallyport-bbr.conf
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -107,6 +110,39 @@ open_firewall() {
 	if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
 		firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && firewall-cmd --reload >/dev/null &&
 			echo "firewalld 已放行 $p/tcp"
+	fi
+}
+
+# 线路丢包时，Linux 默认的 cubic 把每个丢包都当成拥塞而不断降速，丢包
+# 一多几乎发不出数据；BBR 按实测带宽和延迟发送，丢包线路上快得多。只在
+# 还是 cubic/reno 时切换，别人调过的不动；容器里改不了内核参数就跳过。
+enable_bbr() {
+	[[ ${SP_BBR:-y} == [nN] ]] && return
+	local cur
+	cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+	if [ "$cur" = bbr ]; then
+		echo "BBR 已开启"
+		return
+	fi
+	if [ -n "$cur" ] && [ "$cur" != cubic ] && [ "$cur" != reno ]; then
+		echo "拥塞控制是 $cur，保持不变"
+		return
+	fi
+	if systemd-detect-virt -cq 2>/dev/null; then
+		yellow "容器环境，无法开启 BBR（丢包多的线路会比较慢）"
+		return
+	fi
+	modprobe tcp_bbr 2>/dev/null || true
+	if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null) " != *" bbr "* ]]; then
+		yellow "内核不支持 BBR，跳过（丢包多的线路会比较慢）"
+		return
+	fi
+	echo tcp_bbr >"$BBR_MOD"
+	printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' >"$BBR_CONF"
+	if sysctl -q -p "$BBR_CONF"; then
+		green "已开启 BBR（改善丢包线路的速度）"
+	else
+		yellow "开启 BBR 失败，跳过"
 	fi
 }
 
@@ -275,6 +311,7 @@ EOF
 	chgrp sallyport "$CFG"
 	chmod 640 "$CFG"
 
+	enable_bbr
 	write_unit
 	systemctl daemon-reload
 	systemctl enable sallyport >/dev/null
@@ -330,7 +367,7 @@ do_uninstall() {
 	read -rp "确定卸载并删除全部配置？[y/N]: " yn </dev/tty
 	[[ $yn == [yY] ]] || return
 	systemctl disable --now sallyport sallyport-cf 2>/dev/null || true
-	rm -f "$UNIT" "$CF_UNIT" "$BIN" "$SETUP"
+	rm -f "$UNIT" "$CF_UNIT" "$BIN" "$SETUP" "$BBR_CONF" "$BBR_MOD"
 	rm -rf "$DIR" "$(dirname "$CF_SCRIPT")"
 	systemctl daemon-reload
 	userdel sallyport 2>/dev/null || true
@@ -358,7 +395,7 @@ menu() {
 		1) show_links ;;
 		2) do_add ;;
 		3) do_del ;;
-		4) download && systemctl restart sallyport && green "已更新并重启" ;;
+		4) download && enable_bbr && systemctl restart sallyport && green "已更新并重启" ;;
 		5) systemctl restart sallyport && green "已重启" ;;
 		6) journalctl -u sallyport -n 50 --no-pager ;;
 		7) do_install; return ;;
