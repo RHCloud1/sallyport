@@ -7,8 +7,8 @@
 # 更新、卸载。
 #
 # 无人值守安装：设置 SP_YES=1，并按需设置 SP_HOST SP_PORT SP_MODE(direct|cf)
-# SP_CERT(acme|self) SP_DECOY SP_USER SP_CF_ONLY(y|n) SP_BBR(y|n，默认 y)；
-# SALLYPORT_VERSION 指定版本。
+# SP_CERT(acme|self) SP_DECOY SP_USER SP_CF_ONLY(y|n) SP_BBR(y|n，默认 y)
+# SP_BRUTAL(y|n，默认 y)；SALLYPORT_VERSION 指定版本。
 set -euo pipefail
 
 REPO=RHCloud1/sallyport
@@ -146,6 +146,43 @@ enable_bbr() {
 	fi
 }
 
+# 客户端打开「暴力加速」时，服务端按客户端给的带宽发送、丢包也不降速
+# （TCP Brutal，Hysteria 的同名算法）。需要 tcp-brutal 内核模块，用它官方
+# 的脚本经 DKMS 编译安装；装不上也不影响使用，只是暴力加速不生效。
+have_brutal() {
+	[[ " $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null) " == *" brutal "* ]]
+}
+
+ask_brutal() {
+	have_brutal && return
+	if systemd-detect-virt -cq 2>/dev/null; then
+		SP_BRUTAL=n
+		return
+	fi
+	ask SP_BRUTAL "安装 Brutal 加速模块（客户端「暴力加速」要用，需编译 1 到 3 分钟）？y/n" y
+}
+
+install_brutal() {
+	if have_brutal; then
+		echo "Brutal 模块已安装"
+		return
+	fi
+	if systemd-detect-virt -cq 2>/dev/null; then
+		yellow "容器环境装不了内核模块，暴力加速不可用"
+		return
+	fi
+	[[ ${SP_BRUTAL:-y} == [nN] ]] && return
+	echo "安装 Brutal 模块（tcp-brutal 官方脚本）..."
+	local tmp
+	tmp=$(mktemp)
+	if curl -fsSL -o "$tmp" https://tcp.hy2.sh/ && bash "$tmp"; then
+		green "Brutal 模块已安装"
+	else
+		yellow "Brutal 模块安装失败，暴力加速不可用（其他功能不受影响）"
+	fi
+	rm -f "$tmp"
+}
+
 write_unit() {
 	cat >"$UNIT" <<EOF
 [Unit]
@@ -274,6 +311,7 @@ do_install() {
 	ask SP_DECOY "伪装站地址，如 http://127.0.0.1:8080（不需要就直接回车）" ""
 	ask SP_USER "第一个用户名" user1
 	[[ $SP_USER =~ ^[A-Za-z0-9._-]+$ ]] || die "用户名只能用字母、数字和 . _ -"
+	ask_brutal
 
 	download
 
@@ -312,6 +350,7 @@ EOF
 	chmod 640 "$CFG"
 
 	enable_bbr
+	install_brutal
 	write_unit
 	systemctl daemon-reload
 	systemctl enable sallyport >/dev/null

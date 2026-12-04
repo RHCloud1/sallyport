@@ -4,10 +4,13 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
-/** The two things the app remembers: the share link and the mode. */
+/** What the app remembers: the share link, the mode and the Brutal rate. */
 final class Prefs {
     static final String KEY_LINK = "link";
     static final String KEY_MODE = "mode";
+    static final String KEY_BRUTAL = "brutal";
+    /** The Brutal choices in Mbps; 0 leaves sending to the server. */
+    static final int[] BRUTAL_RATES = {0, 20, 50, 100, 200, 500};
     static final String MODE_RULE = "rule";
     static final String MODE_GLOBAL = "global";
 
@@ -23,6 +26,11 @@ final class Prefs {
 
     static String mode(SharedPreferences p) {
         return MODE_GLOBAL.equals(p.getString(KEY_MODE, MODE_RULE)) ? MODE_GLOBAL : MODE_RULE;
+    }
+
+    static int brutal(SharedPreferences p) {
+        int v = p.getInt(KEY_BRUTAL, 0);
+        return v < 0 || v > 10000 ? 0 : v;
     }
 
     /** The link's display name, or its server when it has none. */

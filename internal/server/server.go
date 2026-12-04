@@ -68,6 +68,10 @@ type Config struct {
 	AllowPrivate bool `json:"allow_private,omitempty"`
 	// LogTargets logs every destination. Off by default.
 	LogTargets bool `json:"log_targets,omitempty"`
+	// BrutalMaxMbps caps the rate a client may ask for with TCP Brutal
+	// (0: up to the client). Brutal itself needs the tcp-brutal kernel
+	// module; without it requests are refused.
+	BrutalMaxMbps int `json:"brutal_max_mbps,omitempty"`
 	// Share is how clients reach this server; "sallyport link" turns it
 	// into share links. The server itself does not use it.
 	Share *Share `json:"share,omitempty"`
@@ -142,6 +146,7 @@ type state struct {
 	keys       []door.Key
 	logTargets bool
 	allowPriv  bool
+	brutalMax  uint64 // bytes/s, 0: no cap
 	cert       *tls.Certificate
 }
 
@@ -151,6 +156,7 @@ func buildState(c *Config) (*state, error) {
 		door:       c.Door,
 		logTargets: c.LogTargets,
 		allowPriv:  c.AllowPrivate,
+		brutalMax:  uint64(max(c.BrutalMaxMbps, 0)) * 1e6 / 8,
 	}
 	seen := map[string]bool{}
 	for _, u := range c.Users {
@@ -392,8 +398,8 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 	s.mu.Unlock()
 
 	from := clientIP(r)
+	t := &tunnelInfo{user: name, from: from, conn: ws.NetConn(), viaCDN: r.Header.Get("CF-Connecting-IP") != ""}
 	start := time.Now()
-	var up, down atomic.Int64
 	var streams int
 	log.Printf("tunnel open: user=%s from=%s", name, from)
 	for {
@@ -402,21 +408,39 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, name string
 			break
 		}
 		streams++
-		go s.handleStream(stream, name, &up, &down)
+		go s.handleStream(stream, t)
 	}
 	sess.Close()
 	s.mu.Lock()
 	delete(s.sessions, sess)
 	s.mu.Unlock()
-	log.Printf("tunnel closed: user=%s from=%s streams=%d up=%s down=%s age=%s",
-		name, from, streams, size(up.Load()), size(down.Load()), time.Since(start).Round(time.Second))
+	brutal := ""
+	if r := t.brutal.Load(); r > 0 {
+		brutal = fmt.Sprintf(" brutal=%dMbps", r*8/1e6)
+	}
+	log.Printf("tunnel closed: user=%s from=%s streams=%d up=%s down=%s age=%s%s",
+		name, from, streams, size(t.up.Load()), size(t.down.Load()), time.Since(start).Round(time.Second), brutal)
 }
 
-func (s *Server) handleStream(stream *smux.Stream, user string, up, down *atomic.Int64) {
+// tunnelInfo is what the streams of one tunnel share.
+type tunnelInfo struct {
+	user, from string
+	conn       net.Conn // under the WebSocket, for TCP Brutal
+	viaCDN     bool
+	up, down   atomic.Int64
+	brutal     atomic.Uint64 // granted rate in bytes/s
+}
+
+func (s *Server) handleStream(stream *smux.Stream, t *tunnelInfo) {
 	defer stream.Close()
+	user := t.user
 	_ = stream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	target, err := proto.ReadAddr(stream)
 	if err != nil {
+		return
+	}
+	if target == proto.BrutalTarget {
+		s.serveBrutal(stream, t)
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
@@ -433,8 +457,8 @@ func (s *Server) handleStream(stream *smux.Stream, user string, up, down *atomic
 		return
 	}
 	u, d := proto.Relay(stream, out, time.Minute)
-	up.Add(u)
-	down.Add(d)
+	t.up.Add(u)
+	t.down.Add(d)
 }
 
 func size(n int64) string {

@@ -117,6 +117,27 @@ func settle(t *testing.T, p *pool) {
 	t.Fatal("streams did not close")
 }
 
+func waitFor(t *testing.T, cond func() bool, format string, arg func() int) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf(format, arg())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Without the kernel module (as here) the server refuses Brutal, and the
+// tunnel carries on as before.
+func TestBrutalRefused(t *testing.T) {
+	p, target := stack(t)
+	p.brutal = 50e6 / 8
+	roundTrip(t, p, target).Close()
+	waitFor(t, func() bool { return p.said.Load() == 2 }, "brutal answer %d, want 2 (refused)",
+		func() int { return int(p.said.Load()) })
+	roundTrip(t, p, target).Close()
+}
+
 func TestPoolLifecycle(t *testing.T) {
 	p, target := stack(t)
 
@@ -135,7 +156,7 @@ func TestPoolLifecycle(t *testing.T) {
 	var mu sync.Mutex
 	var streams []*smux.Stream
 	var wg sync.WaitGroup
-	for range streamsPerTunnel + 6 {
+	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -146,9 +167,8 @@ func TestPoolLifecycle(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := p.count(); n != 2 {
-		t.Fatalf("under load: %d tunnels, want 2", n)
-	}
+	// The second tunnel is dialed in the background.
+	waitFor(t, func() bool { return p.count() == 2 }, "under load: %d tunnels, want 2", p.count)
 	for _, s := range streams {
 		s.Close()
 	}

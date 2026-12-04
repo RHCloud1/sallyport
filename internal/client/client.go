@@ -45,6 +45,11 @@ type Config struct {
 	Endpoints []string `json:"endpoints"`
 	// Tunnels is the most WebSockets open at once.
 	Tunnels int `json:"tunnels"`
+	// BrutalMbps, when set, is this side's download bandwidth: the server
+	// is asked to send at that rate whatever the loss (TCP Brutal), which
+	// helps on very lossy lines. Set it close to the real bandwidth; more
+	// only adds loss. Servers without the kernel module ignore it.
+	BrutalMbps int `json:"brutal_mbps"`
 	// DriveUser and DrivePass are a real account on the decoy drive; when
 	// set, the client signs in to it before tunnelling, as its web page would.
 	DriveUser string `json:"drive_user"`
@@ -64,6 +69,8 @@ type Config struct {
 const (
 	ModeGlobal = "global"
 	ModeRule   = "rule"
+
+	MaxBrutalMbps = 10000
 )
 
 func LoadConfig(path string) (*Config, error) {
@@ -131,7 +138,10 @@ func (c *Config) Normalize() error {
 		return errors.New("door must start and end with /")
 	}
 	if c.Tunnels <= 0 {
-		c.Tunnels = 2
+		c.Tunnels = 4
+	}
+	if c.BrutalMbps < 0 || c.BrutalMbps > MaxBrutalMbps {
+		return fmt.Errorf("brutal_mbps must be 0 to %d", MaxBrutalMbps)
 	}
 	if c.Pin != "" {
 		if b, err := hex.DecodeString(c.Pin); err != nil || len(b) != sha256.Size {
@@ -165,6 +175,7 @@ func New(cfg *Config) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{cfg: cfg, pool: newPool(d, cfg.Tunnels), eps: d.eps}
+	c.pool.brutal = uint64(cfg.BrutalMbps) * 1e6 / 8
 	c.SetMode(cfg.Mode)
 	return c, nil
 }

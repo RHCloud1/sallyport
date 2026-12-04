@@ -15,6 +15,12 @@ import (
 	"github.com/xtaci/smux"
 )
 
+// BrutalTarget opens the stream on which a client asks the server to send
+// to it at a fixed rate whatever the loss (TCP Brutal). The request is the
+// rate in bytes/s and a group id, 8 bytes each, big-endian; tunnels with the
+// same group id share the rate. The answer is one byte, 1 if granted.
+const BrutalTarget = "_brutal:0"
+
 const (
 	atypIPv4   = 1
 	atypDomain = 3

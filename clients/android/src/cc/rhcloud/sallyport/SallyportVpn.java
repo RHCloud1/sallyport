@@ -150,7 +150,8 @@ public class SallyportVpn extends VpnService {
 
             String exe = getApplicationInfo().nativeLibraryDir + "/libsallyport.so";
             Process p = new ProcessBuilder(exe, "tun", "-fdsock", sock, "-link", link,
-                    "-mode", Prefs.mode(prefs), "-dns", dns).start();
+                    "-mode", Prefs.mode(prefs), "-dns", dns,
+                    "-brutal", String.valueOf(Prefs.brutal(prefs))).start();
             synchronized (this) {
                 if (my != gen) {
                     p.destroy();

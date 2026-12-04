@@ -101,10 +101,31 @@
         android:textSize="13sp" />
 
     <Button
-        android:id="@+id/import_link"
+        android:id="@+id/brutal"
         android:layout_width="match_parent"
         android:layout_height="50dp"
         android:layout_marginTop="20dp"
+        android:background="@drawable/card_bg"
+        android:elevation="0dp"
+        android:stateListAnimator="@null"
+        android:textAllCaps="false"
+        android:textColor="@color/text"
+        android:textSize="16sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:gravity="center"
+        android:text="@string/brutal_hint"
+        android:textColor="@color/text2"
+        android:textSize="12sp" />
+
+    <Button
+        android:id="@+id/import_link"
+        android:layout_width="match_parent"
+        android:layout_height="50dp"
+        android:layout_marginTop="10dp"
         android:layout_marginBottom="8dp"
         android:background="@drawable/card_bg"
         android:elevation="0dp"

@@ -18,4 +18,8 @@
     <string name="vpn_denied">没有获得 VPN 权限</string>
     <string name="notif_channel">连接状态</string>
     <string name="notif_stop">断开</string>
+    <string name="brutal">暴力加速：%1$s</string>
+    <string name="brutal_off">关闭（自动）</string>
+    <string name="brutal_title">暴力加速</string>
+    <string name="brutal_hint">线路丢包严重时打开，选接近实际下载带宽的值，选高了反而变慢</string>
 </resources>

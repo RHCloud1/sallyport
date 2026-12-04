@@ -19,7 +19,7 @@ var version = "dev"
 const usage = `usage:
   sallyport server -c server.json      run the site and tunnel endpoint
   sallyport client -c client.json      run the local SOCKS5/HTTP proxy
-  sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080]
+  sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080] [-brutal 50]
   sallyport genkey                     print a new user key
   sallyport gencert -host H -dir D     write a self-signed certificate, print its pin
   sallyport pin -cert cert.pem         print a certificate's pin
@@ -100,6 +100,7 @@ func runClient(args []string) {
 	link := fs.String("link", "", "share link, instead of -c")
 	mode := fs.String("mode", "", "global or rule (overrides the config)")
 	listen := fs.String("listen", "", "local proxy address (overrides the config)")
+	brutal := fs.Int("brutal", -1, "download Mbps for TCP Brutal, 0 off (overrides the config)")
 	fs.Parse(args)
 	var cfg *client.Config
 	var err error
@@ -119,6 +120,9 @@ func runClient(args []string) {
 	}
 	if *listen != "" {
 		cfg.Listen = *listen
+	}
+	if *brutal >= 0 {
+		cfg.BrutalMbps = *brutal
 	}
 	if err := cfg.Normalize(); err != nil {
 		log.Fatal(err)

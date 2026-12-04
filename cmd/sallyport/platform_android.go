@@ -23,7 +23,7 @@ import (
 
 // runPlatform adds "tun", which the Android app runs as a child process:
 //
-//	sallyport tun -fdsock NAME -link LINK [-mode rule] [-dns IP,IP]
+//	sallyport tun -fdsock NAME -link LINK [-mode rule] [-dns IP,IP] [-brutal MBPS]
 //
 // It receives the VPN interface over the abstract unix socket NAME, takes
 // "mode rule" / "mode global" lines on stdin, and exits when stdin closes,
@@ -39,6 +39,7 @@ func runPlatform(cmd string, args []string) bool {
 	mode := fs.String("mode", client.ModeRule, "global or rule")
 	dns := fs.String("dns", "", "the phone network's DNS servers, comma separated")
 	mtu := fs.Uint("mtu", 1500, "TUN MTU")
+	brutal := fs.Int("brutal", 0, "download Mbps for TCP Brutal, 0 off")
 	fs.Parse(args)
 	need(*sock, *link)
 	log.SetOutput(os.Stderr)
@@ -71,6 +72,7 @@ func runPlatform(cmd string, args []string) bool {
 	cfg, err := client.FromLink(*link)
 	if err == nil {
 		cfg.Mode = *mode
+		cfg.BrutalMbps = *brutal
 		err = cfg.Normalize()
 	}
 	if err != nil {

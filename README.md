@@ -46,10 +46,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/RHCloud1/sallyport/main/depl
 | 证书 | 直连 + 域名 + 443 端口时可自动申请 Let's Encrypt；其他情况用自签证书，客户端靠链接里的指纹校验 |
 | 伪装站 | 可留空。留空时除隧道外的请求一律返回 404；想要伪装就填一个本机网站地址，见[服务端部署](#服务端部署) |
 | 用户名 | 第一个用户，默认 `user1` |
+| Brutal 模块 | 默认安装，客户端的「暴力加速」要用，见[丢包线路](#丢包线路bbr-与暴力加速) |
 
 装完会打印 `sallyport://` 导入链接（装了 `qrencode` 还会显示二维码）。再次运行同一条命令，或运行 `sallyport-setup`，进入管理菜单：查看链接、添加/删除用户、更新、重启、看日志、卸载。
 
-无人值守安装：`SP_YES=1 SP_HOST=1.2.3.4 SP_PORT=443 SP_MODE=direct bash install.sh`（还可以设 `SP_CERT=acme|self`、`SP_DECOY`、`SP_USER`、`SP_CF_ONLY=y`）。
+脚本还会把服务器的 TCP 拥塞控制切到 BBR（原来是默认的 cubic 时）。
+
+无人值守安装：`SP_YES=1 SP_HOST=1.2.3.4 SP_PORT=443 SP_MODE=direct bash install.sh`（还可以设 `SP_CERT=acme|self`、`SP_DECOY`、`SP_USER`、`SP_CF_ONLY=y`、`SP_BBR=n`、`SP_BRUTAL=n`）。
 
 ### 客户端
 
@@ -62,12 +65,25 @@ bash <(curl -fsSL https://raw.githubusercontent.com/RHCloud1/sallyport/main/depl
 | 软路由 | `sallyport-linux-<架构>` + `sallyport-openwrt.init` | 在路由器上跑客户端，再在 PassWall / OpenClash 里加一个 SOCKS5 节点 `127.0.0.1:1080`，详见 `deploy/openwrt/sallyport.init` |
 | 命令行 | `sallyport-linux-*`、`sallyport-windows-amd64.exe` | `sallyport client -link "sallyport://..." -mode rule` |
 
-两种模式：
+两种模式（两个客户端里还有一个「暴力加速」选项，见下一节）：
 
 - **规则**：国内网站、国内 IP 和局域网直连，其余走代理。名单打包在程序里（域名约 11 万条，来自 Loyalsoldier/v2ray-rules-dat；IP 来自 gaoyifan/china-operator-ip），每次构建时刷新。
 - **全局**：全部走代理（局域网除外）。
 
 Windows 客户端走的是系统代理，浏览器和大多数软件都会用；个别不认系统代理的程序不经过它。安卓客户端是 VPN，所有应用都经过它；由于隧道只承载 TCP，规则模式下发往国内的 UDP 直连，其余 UDP 丢弃（QUIC 等会自动退回 TCP），DNS 由客户端自己处理：直连的域名问本地 DNS，其余经隧道问 8.8.8.8。
+
+### 丢包线路：BBR 与暴力加速
+
+丢包多的线路（例如晚高峰的国际线路，丢包 10% 以上）上，Linux 默认的拥塞控制 cubic 把每个丢包都当成拥塞，速度会掉到每秒十几 KB，表现为"连得上但几乎打不开"。Sallyport 分三层应对：
+
+1. **服务端 BBR**：安装脚本自动开启。BBR 按实测带宽和延迟发送，不因随机丢包降速。在模拟的 200 ms 延迟、双向各 8% 丢包线路上，YouTube 首页从 40 秒打不开变成 5.6 秒打开。
+2. **多条隧道分担**：客户端默认最多开 4 条隧道，每条已有 2 个连接时就再开一条（后台建立，不让请求等）。丢一个包只卡住一条隧道上的连接，不会拖住所有网页。
+3. **暴力加速（TCP Brutal）**：客户端选一个接近自己实际下载带宽的值，服务端就按这个速度发送，丢包也不降速，并补发丢掉的部分，和 Hysteria 的 Brutal 是同一个算法，只是跑在 TCP 上。同一个客户端的所有隧道共享这个总带宽。
+   - 服务器要装 [tcp-brutal](https://github.com/apernet/tcp-brutal) 内核模块（安装脚本默认装；OpenVZ/LXC 等容器装不了）。没装时请求被拒，客户端照常用 BBR。
+   - 只对直连有效。经 Cloudflare 时服务器的 TCP 连接终止在 Cloudflare，服务端不会开启。
+   - 只加速下载方向（服务器发给你的数据）。
+   - **带宽要选准**：选得比实际带宽高，只会制造更多丢包，反而更慢。
+   - 模拟测试（200 ms，50 Mbit 线路，持续 20 秒）：双向各 12% 丢包时 BBR 2.7 MB/s、Brutal 40M 3.4 MB/s；丢包 8% 以下两者接近。丢包越重差距越大。
 
 ### 导入链接
 
@@ -169,11 +185,12 @@ Cloudflare 在中间会终止 TLS，所以这一层加密保证 Cloudflare 也�
 
 | 行为 | 取值 |
 |---|---|
-| 每条隧道最多承载的流 | 24 |
-| 同时打开的隧道 | 默认最多 2 条（`tunnels`） |
+| 何时再开一条隧道 | 每条隧道都已有 2 个流时，在后台再开一条；新流放到流最少的隧道上 |
+| 同时打开的隧道 | 默认最多 4 条（`tunnels`） |
 | 多余隧道空闲多久关闭 | 90 秒 |
 | 最后一条隧道空闲保留 | 10 分钟 |
 | 隧道寿命 | 随机 20–45 分钟，到期后不再接新流，旧流走完再关 |
+| 暴力加速 | 每条隧道建好后开一个目标为 `_brutal:0` 的流，发送速率（字节/秒）和组号各 8 字节，服务端回 1 字节（1 = 已开启）。组号由客户端随机生成、服务端再混入用户名，同一客户端的隧道共享速率 |
 | 心跳间隔 | 随机 20–64 秒（Cloudflare 免费版 100 秒无数据会断开 WebSocket） |
 | 连接失败退避 | 1 秒起，翻倍到 30 秒；退避不超过 10 秒时新请求排队等待而不是报错 |
 | 前奏 | 启动后第一次、或冷了 30 分钟后执行一次，失败不影响开隧道 |
@@ -340,6 +357,7 @@ sallyport.exe client -c client.json    # Windows，可写成一个 .bat 双击�
 | `users` | 空 | `[{ "name": "...", "key": "..." }]`，名字唯一，key 来自 `sallyport genkey` |
 | `allow_private` | `false` | 允许隧道访问内网、回环、CGNAT 等地址。默认拒绝，防止用户摸到网盘后台或云厂商元数据接口 |
 | `log_targets` | `false` | 记录每个访问的目标地址。默认不记 |
+| `brutal_max_mbps` | `0` | 客户端暴力加速可要求的最高速率（Mbps），0 表示不限。需要 tcp-brutal 模块 |
 | `share` | 空 | `{"server": "域名或IP", "port": 443, "pin": "...", "endpoints": [...], "name": "..."}`，只给 `sallyport link` / `user add` 生成链接用，服务端本身不读 |
 
 ### 客户端 `client.json`
@@ -354,7 +372,8 @@ sallyport.exe client -c client.json    # Windows，可写成一个 .bat 双击�
 | `door` | `/api/sync/` | 与服务端一致 |
 | `key` | 必填 | 该用户的密钥 |
 | `endpoints` | 空 | Cloudflare IP 列表，见[优选 IP](#优选-ip) |
-| `tunnels` | `2` | 最多同时打开的隧道数 |
+| `tunnels` | `4` | 最多同时打开的隧道数 |
+| `brutal_mbps` | `0` | 暴力加速：本机的下载带宽（Mbps），0 为关闭。见[丢包线路](#丢包线路bbr-与暴力加速) |
 | `drive_user` / `drive_pass` | 空 | 网盘账号，用于前奏登录 |
 | `pin` | 空 | 服务器证书的 SHA-256（十六进制）。设了就只认这张证书，用于自签证书的服务器 |
 | `ca_file` / `insecure` | 空 / `false` | 仅用于测试私有证书，正常使用不要设 |
@@ -364,7 +383,7 @@ sallyport.exe client -c client.json    # Windows，可写成一个 .bat 双击�
 ```
 sallyport server -c server.json              运行服务端（收到 SIGHUP 时重新加载配置）
 sallyport client -c client.json              运行客户端
-sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080]
+sallyport client -link sallyport://... [-mode rule] [-listen 127.0.0.1:1080] [-brutal 50]
 sallyport genkey                             生成一把新密钥
 sallyport gencert -host <域名或IP> -dir <目录>  生成自签证书，输出指纹
 sallyport pin -cert cert.pem                 输出证书指纹
@@ -398,9 +417,11 @@ reload 失败（例如 JSON 写错）会在日志里报错并继续用旧配置�
 | `site unavailable (HTTP 5xx)` | Cloudflare 连不上源站，或网盘没运行 | 检查 `systemctl status sallyport filebrowser`、防火墙、Cloudflare SSL 模式 |
 | `tunnel: ... timeout` / 连接被重置 | 本地网络到 Cloudflare 不通 | 换网络，或在 `endpoints` 填其他 Cloudflare IP |
 | `tunnel unavailable, retrying shortly` | 正在退避重连 | 一般会自动恢复；持续出现就看上一条错误 |
+| `brutal: not available on the server` | 服务器没装 tcp-brutal 模块，或经 Cloudflare 连接 | 在服务器上重新运行安装脚本，或 `bash <(curl -fsSL https://tcp.hy2.sh/)` |
 
 服务端：
 
+- 能连但特别慢、大网页打不开：线路丢包重。确认服务器 `sysctl net.ipv4.tcp_congestion_control` 是 `bbr`，再试客户端的暴力加速。
 - 网盘页面显示 502：`decoy` 地址不对，或 File Browser 没运行。
 - `x is not a public address`：目标是内网地址，被 `allow_private=false` 拒绝。
 - 用浏览器打开 `https://域名:端口/` 能看到网盘，说明 Cloudflare、证书、网盘都正常，剩下的问题只在口令（key / door / 时间）。

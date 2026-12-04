@@ -2,7 +2,7 @@
 
 // Sallyport for Windows: a tray icon that runs the local proxy and points
 // the system proxy at it. Left click turns it on and off; the right-click
-// menu picks rule or global mode and imports a share link.
+// menu picks rule or global mode, the Brutal rate, and imports a share link.
 package main
 
 import (
@@ -40,6 +40,8 @@ type settings struct {
 	Mode    string `json:"mode"`
 	Enabled bool   `json:"enabled"`
 	Port    int    `json:"port"`
+	// Brutal is the download Mbps asked of the server (TCP Brutal), 0 off.
+	Brutal int `json:"brutal"`
 	// Saved is the system proxy as it was before Sallyport turned it on.
 	Saved *proxySettings `json:"saved,omitempty"`
 }
@@ -53,7 +55,18 @@ type app struct {
 	cancel context.CancelFunc
 
 	status, toggle, rule, global, imp, quit *systray.MenuItem
+	brutal                                  *systray.MenuItem
+	rates                                   []rateItem
 }
+
+type rateItem struct {
+	mbps int
+	item *systray.MenuItem
+}
+
+// brutalRates are the menu's choices; 0 leaves sending to the server's own
+// congestion control.
+var brutalRates = []int{0, 20, 50, 100, 200, 500}
 
 func main() {
 	if !singleInstance() {
@@ -92,6 +105,9 @@ func (a *app) load() {
 	if a.set.Port <= 0 || a.set.Port > 65535 {
 		a.set.Port = defaultPort
 	}
+	if a.set.Brutal < 0 || a.set.Brutal > client.MaxBrutalMbps {
+		a.set.Brutal = 0
+	}
 }
 
 func (a *app) save() {
@@ -111,6 +127,11 @@ func (a *app) ready() {
 	a.rule = systray.AddMenuItemCheckbox("规则模式（国内直连）", "", false)
 	a.global = systray.AddMenuItemCheckbox("全局模式", "", false)
 	systray.AddSeparator()
+	a.brutal = systray.AddMenuItem("", "线路丢包严重时，让服务器按你的下载带宽发送。填得比实际带宽高反而会变慢")
+	for _, r := range brutalRates {
+		a.rates = append(a.rates, rateItem{r, a.brutal.AddSubMenuItemCheckbox(rateName(r), "", false)})
+	}
+	systray.AddSeparator()
 	a.imp = systray.AddMenuItem("从剪贴板导入链接", "复制 sallyport:// 链接后点这里")
 	a.quit = systray.AddMenuItem("退出", "")
 	systray.SetOnTapped(func() { a.setEnabled(!a.enabled()) })
@@ -126,6 +147,13 @@ func (a *app) ready() {
 		a.setEnabled(true)
 	}
 
+	for _, r := range a.rates {
+		go func() {
+			for range r.item.ClickedCh {
+				a.setBrutal(r.mbps)
+			}
+		}()
+	}
 	go func() {
 		for {
 			select {
@@ -192,7 +220,22 @@ func (a *app) refresh(msg string) {
 		a.global.Check()
 		a.rule.Uncheck()
 	}
+	a.brutal.SetTitle("暴力加速：" + rateName(set.Brutal))
+	for _, r := range a.rates {
+		if r.mbps == set.Brutal {
+			r.item.Check()
+		} else {
+			r.item.Uncheck()
+		}
+	}
 	systray.SetTooltip("Sallyport - " + msg)
+}
+
+func rateName(mbps int) string {
+	if mbps == 0 {
+		return "关闭（自动）"
+	}
+	return fmt.Sprintf("%d Mbps", mbps)
 }
 
 func (a *app) setEnabled(on bool) {
@@ -233,6 +276,7 @@ func (a *app) startLocked() error {
 		return fmt.Errorf("链接无效：%v", err)
 	}
 	cfg.Mode = a.set.Mode
+	cfg.BrutalMbps = a.set.Brutal
 	ln, port, err := listen(a.set.Port)
 	if err != nil {
 		return fmt.Errorf("无法监听本地端口：%v", err)
@@ -264,7 +308,7 @@ func (a *app) startLocked() error {
 		a.set.Saved = saved
 	}
 	a.cli, a.cancel = cli, cancel
-	log.Printf("started on %s, %s mode", cfg.Listen, cfg.Mode)
+	log.Printf("started on %s, %s mode, brutal %d Mbps", cfg.Listen, cfg.Mode, cfg.BrutalMbps)
 	return nil
 }
 
@@ -305,6 +349,21 @@ func (a *app) setMode(mode string) {
 	a.save()
 	a.mu.Unlock()
 	a.refresh("")
+}
+
+// setBrutal applies to new tunnels only, so a running proxy is restarted.
+func (a *app) setBrutal(mbps int) {
+	a.mu.Lock()
+	a.set.Brutal = mbps
+	running := a.cli != nil
+	a.stopLocked()
+	a.save()
+	a.mu.Unlock()
+	if running {
+		a.setEnabled(true)
+	} else {
+		a.refresh("")
+	}
 }
 
 func (a *app) importLink() {
